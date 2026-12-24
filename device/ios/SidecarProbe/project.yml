@@ -1,0 +1,30 @@
+name: SidecarProbe
+options:
+  bundleIdPrefix: ca.axetechnologies
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: 237Q6KHJY6
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.9"
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: 0.1.0
+targets:
+  SidecarProbe:
+    type: application
+    platform: iOS
+    sources: [SidecarProbe]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ca.axetechnologies.sidecarprobe
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+    info:
+      path: SidecarProbe/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UIIdleTimerDisabled: true
+        NSLocalNetworkUsageDescription: SidecarProbe advertises a local service so the paired computer can measure the USB link.
+        NSBonjourServices: [_sidecarprobe._tcp]
