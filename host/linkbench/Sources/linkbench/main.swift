@@ -14,7 +14,12 @@ import CoreImage
 // Usage: linkbench [--mb 256] [--pings 200] [--streams 4]
 //                  [--endpoint '[fe80::…%anri1]:7777'] [--wired]
 //                  [--json out.json] [--lend <mb>|release] [--matmul <n>]
-//        linkbench --pair     generate/rotate the secret and show its QR code
+//        linkbench --pair [--qr ansi|text|png] [--png <path>]
+//                             generate/rotate the secret and show its QR code.
+//                             Default mode is ansi on a real terminal and text
+//                             (Unicode half-blocks, survives pipes, logs and
+//                             agent conversations) everywhere else; --png writes
+//                             an image and prints its path, for any screen.
 // --streams N stripes UP/DOWN across N parallel TCP connections and reports the
 // aggregate; RTT, HELLO, LEND and MATMUL run on stream 0 only. --endpoint skips
 // Bonjour — the way onto the USB NCM link (anri1), whose link-local address mDNS
@@ -27,6 +32,8 @@ var lend: Int? = nil        // nil: bench; n: lend n MB; 0: release all
 var matmulN: Int? = nil     // --matmul n: ship an n×n×n fp16 GEMM to the phone GPU
 var wired = false           // --wired: refuse everything but the USB (NCM) interface
 var pairMode = false        // --pair: mint a secret, print the QR, exit
+var qrMode: String? = nil   // --qr ansi|text|png; default: ansi on a tty, else text
+var pngPath: String? = nil  // --png <path>: write the QR image there
 var streams = 1             // parallel TCP connections for UP/DOWN
 var literal: String? = nil  // --endpoint host:port, v6 as [addr%iface]:port
 var args = Array(CommandLine.arguments.dropFirst())
@@ -42,6 +49,8 @@ while let a = args.first {
     case "--matmul": matmulN = Int(args.removeFirst()) ?? 0
     case "--wired": wired = true
     case "--pair", "pair": pairMode = true
+    case "--qr": qrMode = args.removeFirst()
+    case "--png": pngPath = args.removeFirst()
     case "--streams": streams = max(1, Int(args.removeFirst()) ?? 1)
     case "--endpoint": literal = args.removeFirst()
     default: FileHandle.standardError.write(Data("unknown arg \(a)\n".utf8)); exit(2)
@@ -70,9 +79,8 @@ func base64URL(_ d: Data) -> String {
         .replacingOccurrences(of: "=", with: "")
 }
 
-// Render the QR straight into the terminal: 2 cells per module, dark-on-light
-// with an explicit quiet zone, so it scans regardless of the terminal theme.
-func printQR(_ payload: String) {
+/// The QR as a module matrix (true = dark), via CoreImage.
+func qrMatrix(_ payload: String) -> (w: Int, h: Int, dark: [Bool]) {
     let filter = CIFilter(name: "CIQRCodeGenerator")!
     filter.setValue(payload.data(using: .utf8)!, forKey: "inputMessage")
     filter.setValue("M", forKey: "inputCorrectionLevel")
@@ -87,17 +95,66 @@ func printQR(_ payload: String) {
     else { fail("QR raster failed") }
     gray.interpolationQuality = .none
     gray.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return (w, h, px.map { $0 < 128 })
+}
 
+// Render the QR straight into a real terminal: 2 cells per module, dark-on-light
+// with an explicit quiet zone, so it scans regardless of the terminal theme.
+func printQRAnsi(_ payload: String) {
+    let (w, h, dark) = qrMatrix(payload)
     let quiet = 2
-    let light = "\u{1B}[47m  ", dark = "\u{1B}[40m  ", reset = "\u{1B}[0m"
-    let blank = String(repeating: light, count: w + 2 * quiet) + reset
+    let lightC = "\u{1B}[47m  ", darkC = "\u{1B}[40m  ", reset = "\u{1B}[0m"
+    let blank = String(repeating: lightC, count: w + 2 * quiet) + reset
     for _ in 0..<quiet { print(blank) }
     for y in 0..<h {
-        var line = String(repeating: light, count: quiet)
-        for x in 0..<w { line += px[y * w + x] < 128 ? dark : light }
-        print(line + String(repeating: light, count: quiet) + reset)
+        var line = String(repeating: lightC, count: quiet)
+        for x in 0..<w { line += dark[y * w + x] ? darkC : lightC }
+        print(line + String(repeating: lightC, count: quiet) + reset)
     }
     for _ in 0..<quiet { print(blank) }
+}
+
+// Plain-text rendering: Unicode half-blocks, two QR rows per text line, no escape
+// codes — survives pipes, logs, CI output and agent conversations. Light modules
+// are drawn filled (bright on a dark surface); phone cameras read inverted codes.
+func printQRText(_ payload: String) {
+    let (w, h, dark) = qrMatrix(payload)
+    let quiet = 2
+    let W = w + 2 * quiet
+    func isDark(_ x: Int, _ y: Int) -> Bool {
+        let qx = x - quiet, qy = y - quiet
+        guard qx >= 0, qx < w, qy >= 0, qy < h else { return false }  // quiet zone is light
+        return dark[qy * w + qx]
+    }
+    var y = -2  // one extra light half-row of margin top and bottom
+    while y < h + 2 * quiet {
+        var line = ""
+        for x in 0..<W {
+            let top = !isDark(x, y), bottom = !isDark(x, y + 1)   // light = filled
+            switch (top, bottom) {
+            case (true, true): line += "█"
+            case (true, false): line += "▀"
+            case (false, true): line += "▄"
+            case (false, false): line += " "
+            }
+        }
+        print(line)
+        y += 2
+    }
+}
+
+/// Write the QR as a PNG (16 px per module) — for any screen, no terminal needed.
+func writeQRPng(_ payload: String, to path: String) {
+    let filter = CIFilter(name: "CIQRCodeGenerator")!
+    filter.setValue(payload.data(using: .utf8)!, forKey: "inputMessage")
+    filter.setValue("M", forKey: "inputCorrectionLevel")
+    guard let img = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 16, y: 16))
+    else { fail("QR generation failed") }
+    do {
+        try CIContext().writePNGRepresentation(of: img, to: URL(fileURLWithPath: path),
+                                               format: .RGBA8,
+                                               colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+    } catch { fail("could not write \(path): \(error)") }
 }
 
 if pairMode {
@@ -109,10 +166,19 @@ if pairMode {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFile.path)
     } catch { fail("could not write \(keyFile.path): \(error)") }
     let name = Host.current().localizedName ?? "computer"
+    let payload = "sidecar1:\(base64URL(secret)):\(name)"
     print("new link key -> \(keyFile.path)")
-    print("on the phone: Sidecar Probe -> Scan to pair, point at this code as \"\(name)\":\n")
-    printQR("sidecar1:\(base64URL(secret)):\(name)")
-    print("\nanyone who photographs this code can command the phone; run --pair again to rotate.")
+    let mode = qrMode ?? (isatty(1) == 1 ? "ansi" : "text")
+    if let png = pngPath ?? (mode == "png" ? FileManager.default.temporaryDirectory
+            .appendingPathComponent("sidecar-pair.png").path : nil) {
+        writeQRPng(payload, to: png)
+        print("QR image -> \(png)")
+    }
+    if mode == "ansi" || mode == "text" {
+        print("on the phone: Sidecar Probe -> Scan to pair, point at this code as \"\(name)\":\n")
+        mode == "ansi" ? printQRAnsi(payload) : printQRText(payload)
+    }
+    print("\nanyone who sees this code can command the phone; run --pair again to rotate.")
     exit(0)
 }
 

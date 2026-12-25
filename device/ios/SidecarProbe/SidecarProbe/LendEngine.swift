@@ -29,7 +29,7 @@ final class LendEngine: ObservableObject {
     static let step: Int = 256 << 20
     private let floor: Int = 300 << 20
     private let relendHeadroom: Int = (300 << 20) + 2 * (256 << 20)
-    private let maxLoans = 16                  // overshoot cap: 4 GB of volatile loans
+    private let maxLoans = 24                  // overshoot cap: 6 GB of volatile loans
 
     private var mallocBlocks: [UnsafeMutableRawPointer] = []
     private var heldBuffers: [MTLBuffer] = []
