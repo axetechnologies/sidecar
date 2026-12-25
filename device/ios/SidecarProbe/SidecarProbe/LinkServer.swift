@@ -1,9 +1,16 @@
 import Foundation
 import Network
 import UIKit
+import CryptoKit
 
 /// TCP server the host bench drives. Advertised over Bonjour as _sidecarprobe._tcp
 /// so the host finds it on the USB (NCM) interface without typed addresses.
+///
+/// On accept the phone sends a 17-byte greeting: 1 flag byte (bit0 = locked) +
+/// a 16-byte random nonce, fresh per connection. While one or more hosts are
+/// paired (PairStore), the connection is locked: the first command must be AUTH
+/// with a valid HMAC over that nonce, or the connection is closed. The gate runs
+/// once at accept — commands after admission cost exactly what they did before.
 ///
 /// Wire format, host -> phone, per command: 1 byte cmd + 4 bytes big-endian length.
 ///   0x01 RTT   length is the echo payload size; phone echoes the payload back as-is.
@@ -13,6 +20,9 @@ import UIKit
 ///   0x04 LEND  length is MB to lend (0 releases all); phone allocates and wires it,
 ///              replies 8+8 bytes big-endian: total held, os available after.
 ///   0x05 HELLO length is a UTF-8 host name; phone replies 4-byte length + its name.
+///   0x06 AUTH  length is 32; payload is HMAC-SHA256(secret, greeting nonce).
+///              Valid -> phone replies 1 byte 0x01 and admits the connection.
+///              Invalid on a locked connection -> closed without a reply.
 final class LinkServer: ObservableObject {
     @Published var status = "stopped"
     @Published var lastEvent = "—"
@@ -26,6 +36,8 @@ final class LinkServer: ObservableObject {
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "linkserver")
+    private var connCount = 0               // guarded by `queue`
+    private static let zeroChunk = Data(count: 4 << 20)
 
     func start() {
         let params = NWParameters.tcp
@@ -39,17 +51,75 @@ final class LinkServer: ObservableObject {
             DispatchQueue.main.async { self?.status = "\(st)" }
         }
         l.newConnectionHandler = { [weak self] conn in
-            conn.start(queue: self?.queue ?? .global())
-            DispatchQueue.main.async { self?.connected = true }
-            self?.note("host connected")
+            guard let self else { return }
+            // Own queue per connection: a shared queue would serialize parallel streams.
+            conn.start(queue: DispatchQueue(label: "linkserver.conn"))
+            self.queue.async { self.connCount += 1; self.publishConnected() }
             conn.stateUpdateHandler = { [weak self] st in
-                if case .cancelled = st { DispatchQueue.main.async { self?.connected = false } }
-                if case .failed = st { DispatchQueue.main.async { self?.connected = false } }
+                switch st {
+                case .cancelled, .failed:
+                    self?.queue.async { self?.connCount -= 1; self?.publishConnected() }
+                default: break
+                }
             }
-            self?.readCommand(conn)
+            self.greet(conn)
         }
         l.start(queue: queue)
         listener = l
+    }
+
+    // MARK: admission — once per connection, zero cost after
+
+    /// Greeting: [flags][nonce x16]. Pairings are snapshotted here, so a scan
+    /// arms (or a forget disarms) the gate for the very next connection.
+    private func greet(_ conn: NWConnection) {
+        let keys = PairStore.shared.snapshot()
+        let nonce = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) })
+        var greeting = Data([keys.isEmpty ? 0 : 1])
+        greeting.append(nonce)
+        conn.send(content: greeting, completion: .contentProcessed { [weak self] err in
+            guard let self, err == nil else { conn.cancel(); return }
+            if keys.isEmpty {
+                DispatchQueue.main.async { self.connected = true }
+                self.note("host connected")
+                self.readCommand(conn)
+            } else {
+                self.gate(conn, nonce: nonce, keys: keys)
+            }
+        })
+    }
+
+    /// Locked: exactly one AUTH frame (1 + 4 + 32 bytes) proves possession of a
+    /// paired secret. isValidAuthenticationCode compares in constant time; the
+    /// nonce is this connection's, so a replayed MAC from a sniffed handshake
+    /// fails. Anything else closes the connection without a reply.
+    private func gate(_ conn: NWConnection, nonce: Data, keys: [PairedHost]) {
+        conn.receive(minimumIncompleteLength: 37, maximumLength: 37) { [weak self] data, _, _, err in
+            guard let self, let d = data, d.count == 37, err == nil else { conn.cancel(); return }
+            let cmd = d[d.startIndex]
+            let len = d.dropFirst().prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+            let mac = d.suffix(32)
+            guard cmd == 0x06, len == 32,
+                  let host = keys.first(where: {
+                      HMAC<SHA256>.isValidAuthenticationCode(
+                          mac, authenticating: nonce, using: SymmetricKey(data: $0.key))
+                  })
+            else {
+                self.note("refused an unpaired host")
+                conn.cancel()
+                return
+            }
+            DispatchQueue.main.async { self.connected = true; self.peerName = host.name }
+            self.note("verified \(host.name)")
+            conn.send(content: Data([0x01]), completion: .contentProcessed { _ in
+                self.readCommand(conn)
+            })
+        }
+    }
+
+    private func publishConnected() {
+        let up = connCount > 0
+        DispatchQueue.main.async { self.connected = up }
     }
 
     private func note(_ s: String) {
@@ -67,7 +137,6 @@ final class LinkServer: ObservableObject {
         conn.receive(minimumIncompleteLength: 5, maximumLength: 5) { [weak self] data, _, eof, err in
             guard let self, let d = data, d.count == 5, err == nil else {
                 if eof != true { conn.cancel() }
-                DispatchQueue.main.async { self?.connected = false }
                 return
             }
             let cmd = d[d.startIndex]
@@ -78,8 +147,22 @@ final class LinkServer: ObservableObject {
             case 0x03: self.blast(conn, remaining: len)
             case 0x04: self.lend(conn, mb: len)
             case 0x05: self.hello(conn, len: len)
+            case 0x06: self.absorbAuth(conn, len: len)
+            case 0x07: self.compute(conn, len: len)
             default: conn.cancel()
             }
+        }
+    }
+
+    /// AUTH after admission (or on an unlocked phone): absorb and ack, so a host
+    /// that always authenticates keeps working against an unpaired phone.
+    private func absorbAuth(_ conn: NWConnection, len: Int) {
+        guard len > 0, len <= 64 else { conn.cancel(); return }
+        conn.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] _, _, _, err in
+            guard let self, err == nil else { conn.cancel(); return }
+            conn.send(content: Data([0x01]), completion: .contentProcessed { _ in
+                self.readCommand(conn)
+            })
         }
     }
 
@@ -109,8 +192,8 @@ final class LinkServer: ObservableObject {
 
     private func blast(_ conn: NWConnection, remaining: Int) {
         if remaining == 0 { note("DOWN done"); readCommand(conn); return }
-        let chunk = min(remaining, 4 << 20)
-        let buf = Data(count: chunk) // zeros; USB NCM does not compress
+        let chunk = min(remaining, Self.zeroChunk.count)
+        let buf = Self.zeroChunk.prefix(chunk) // zeros; USB NCM does not compress
         conn.send(content: buf, completion: .contentProcessed { [weak self] err in
             guard err == nil else { conn.cancel(); return }
             self?.addDown(chunk)
@@ -150,6 +233,52 @@ final class LinkServer: ObservableObject {
             var reply = Data(bytes: &n, count: 4)
             reply.append(mine)
             conn.send(content: reply, completion: .contentProcessed { _ in self.readCommand(conn) })
+        }
+    }
+
+    // MARK: compute — the phone GPU works for the host
+
+    /// COMPUTE bodies run to tens of MB — far past what one receive call
+    /// returns — so accumulate in transport-sized chunks to the exact length.
+    private func receiveExactly(_ conn: NWConnection, _ total: Int, into acc: Data,
+                                then: @escaping (Data?) -> Void) {
+        if acc.count == total { then(acc); return }
+        let want = min(total - acc.count, 4 << 20)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: want) { [weak self] data, _, _, err in
+            guard let self, let d = data, err == nil else { then(nil); return }
+            self.addUp(d.count)
+            self.receiveExactly(conn, total, into: acc + d, then: then)
+        }
+    }
+
+    private func compute(_ conn: NWConnection, len: Int) {
+        guard len >= 12 else { conn.cancel(); return }
+        receiveExactly(conn, len, into: Data()) { [weak self] body in
+            guard let self, let body else { conn.cancel(); return }
+            func u32(_ off: Int) -> Int {
+                let s = body.startIndex + off
+                return body[s ..< s + 4].reduce(0) { ($0 << 8) | Int($1) }
+            }
+            let m = u32(0), k = u32(4), n = u32(8)
+            let aBytes = m * k * 2, bBytes = k * n * 2
+            guard m > 0, k > 0, n > 0, len == 12 + aBytes + bBytes else { conn.cancel(); return }
+            let s = body.startIndex
+            let a = body.subdata(in: s + 12 ..< s + 12 + aBytes)
+            let b = body.subdata(in: s + 12 + aBytes ..< s + 12 + aBytes + bBytes)
+            guard let r = ComputeEngine.shared.matmul(m: m, k: k, n: n, a: a, b: b) else {
+                self.note("COMPUTE failed \(m)x\(k)x\(n)")
+                conn.cancel()
+                return
+            }
+            var ns = r.gpuNs.bigEndian
+            var reply = Data(bytes: &ns, count: 8)
+            reply.append(r.c)
+            self.note(String(format: "COMPUTE %dx%dx%d in %.1f ms GPU", m, k, n, Double(r.gpuNs) / 1e6))
+            self.addDown(reply.count)
+            conn.send(content: reply, completion: .contentProcessed { [weak self] err in
+                guard err == nil else { conn.cancel(); return }
+                self?.readCommand(conn)
+            })
         }
     }
 }
