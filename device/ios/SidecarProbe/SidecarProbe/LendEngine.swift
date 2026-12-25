@@ -1,56 +1,87 @@
 import Foundation
+import Metal
 import os
 
-/// Allocates and wires real memory, in steps, so the phone genuinely holds it.
-/// The record is persisted BEFORE each step: if iOS kills the app at the edge,
-/// the high-water mark survives the death. That is the limit nobody has written down.
+/// Tiered lender. Two vaults on screen, three honesty labels:
+///   held   — malloc + nonvolatile Metal: real RAM, counted against the jetsam budget.
+///   loaned — purgeable-volatile Metal: resident pages the kernel may take back any
+///            instant; excluded from the metered footprint, so they ride ABOVE the
+///            jetsam line. Never summed into "held".
+/// Every record is persisted BEFORE the step that risks the kill, so the high-water
+/// mark survives jetsam. The fill is incompressible noise: the compressor must not
+/// be able to shrink what we claim to hold.
 final class LendEngine: ObservableObject {
     static let shared = LendEngine()
 
-    @Published var heldBytes: UInt64 = 0
+    @Published var mallocHeldBytes: UInt64 = 0
+    @Published var metalHeldBytes: UInt64 = 0
+    @Published var loanedBytes: UInt64 = 0
+    @Published var reclaimedByOS: UInt64 = 0
     @Published var hunting = false
+    @Published var pressure: String = "normal"
+
     @Published var record: UInt64 = UserDefaults.standard.object(forKey: "lend.record") as? UInt64 ?? 0
+    @Published var loanedRecord: UInt64 = UserDefaults.standard.object(forKey: "lend2.record.loaned") as? UInt64 ?? 0
 
-    static let step: Int = 256 << 20          // 256 MB
-    private let floor: Int = 300 << 20        // stop hunting below this much headroom
-    private var blocks: [UnsafeMutableRawPointer] = []
+    /// What the phone genuinely holds against its budget.
+    var heldBytes: UInt64 { mallocHeldBytes + metalHeldBytes }
+
+    static let step: Int = 256 << 20
+    private let floor: Int = 300 << 20
+    private let relendHeadroom: Int = (300 << 20) + 2 * (256 << 20)
+    private let maxLoans = 16                  // overshoot cap: 4 GB of volatile loans
+
+    private var mallocBlocks: [UnsafeMutableRawPointer] = []
+    private var heldBuffers: [MTLBuffer] = []
+    private var loanedBuffers: [MTLBuffer] = []
+    private let device = MTLCreateSystemDefaultDevice()
     private let queue = DispatchQueue(label: "lend", qos: .userInitiated)
+    private var pressureSource: DispatchSourceMemoryPressure?
+    private var calmHeartbeats = 0
+    private var loanFailures = 0
 
-    /// Lend one step. Returns the new total synchronously-ish via completion on main.
+    init() { startPressureSource() }
+
+    // MARK: lending
+
     func lend(completion: (() -> Void)? = nil) {
         queue.async { [self] in
             guard os_proc_available_memory() > Self.step + floor / 2 else {
                 DispatchQueue.main.async { completion?() }
                 return
             }
-            let total = UInt64(blocks.count + 1) * UInt64(Self.step)
-            persistRecord(total)                       // record first, then risk the step
-            guard let p = malloc(Self.step) else {
-                DispatchQueue.main.async { completion?() }
-                return
-            }
-            memset(p, 0xA5, Self.step)                 // touch every page: really held
-            blocks.append(p)
-            DispatchQueue.main.async {
-                self.heldBytes = total
-                completion?()
-            }
+            lendMallocStep()
+            DispatchQueue.main.async { completion?() }
         }
+    }
+
+    private func lendMallocStep() {
+        let total = UInt64(mallocBlocks.count + 1) * UInt64(Self.step) + metalHeldBytes
+        persist(total, key: "lend.record") { self.record = $0 }
+        guard let p = malloc(Self.step) else { return }
+        Self.fillIncompressible(p, Self.step)
+        mallocBlocks.append(p)
+        publishTotals()
     }
 
     func releaseAll() {
         queue.async { [self] in
-            blocks.forEach { free($0) }
-            blocks.removeAll()
-            DispatchQueue.main.async { self.heldBytes = 0; self.hunting = false }
+            mallocBlocks.forEach { free($0) }
+            mallocBlocks.removeAll()
+            heldBuffers.removeAll()
+            loanedBuffers.removeAll()
+            loanFailures = 0
+            DispatchQueue.main.async { self.hunting = false }
+            publishTotals()
         }
     }
 
-    /// Walk to the edge in steps until headroom runs out. iOS may jetsam the app
-    /// at the limit; the persisted record is the result either way.
+    // MARK: the hunt — malloc to the edge, then overshoot with volatile loans
+
     func huntLimit() {
         guard !hunting else { return }
         hunting = true
+        loanFailures = 0
         stepHunt()
     }
 
@@ -59,7 +90,7 @@ final class LendEngine: ObservableObject {
     private func stepHunt() {
         guard hunting else { return }
         if os_proc_available_memory() < floor {
-            DispatchQueue.main.async { self.hunting = false }
+            overshootOneStep()
             return
         }
         lend { [weak self] in
@@ -67,11 +98,120 @@ final class LendEngine: ObservableObject {
         }
     }
 
-    private func persistRecord(_ candidate: UInt64) {
-        if candidate > record {
-            UserDefaults.standard.set(candidate, forKey: "lend.record")
-            UserDefaults.standard.synchronize()        // survive an imminent jetsam
-            DispatchQueue.main.async { self.record = candidate }
+    /// The conversion cycle that makes overshoot possible at the edge:
+    /// free one malloc step -> allocate a Metal buffer in the freed headroom ->
+    /// fill -> flip volatile (leaves the metered footprint) -> re-malloc the step.
+    /// Net per cycle: held unchanged, loaned +256 MB of resident pages above the line.
+    private func overshootOneStep() {
+        queue.async { [self] in
+            guard hunting, loanedBuffers.count < maxLoans, loanFailures < 3,
+                  let dev = device, let block = mallocBlocks.popLast() else {
+                DispatchQueue.main.async { self.hunting = false }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.holdTheEdge() }
+                return
+            }
+            free(block)
+            publishTotals()
+            guard let buf = dev.makeBuffer(length: Self.step, options: .storageModeShared) else {
+                loanFailures += 1
+                lendMallocStep()   // put the step back; try again next pass
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.overshootOneStep() }
+                return
+            }
+            Self.fillIncompressible(buf.contents(), Self.step)
+            buf.setPurgeableState(.volatile)
+            loanedBuffers.append(buf)
+            persist(UInt64(loanedBuffers.count) * UInt64(Self.step), key: "lend2.record.loaned") { self.loanedRecord = $0 }
+            lendMallocStep()       // reclaim the counted step: held returns to the edge
+            publishTotals()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.overshootOneStep() }
+        }
+    }
+
+    /// Sit AT the edge: re-lend only after sustained headroom, never on noise.
+    private func holdTheEdge() {
+        let avail = os_proc_available_memory()
+        if avail > relendHeadroom {
+            calmHeartbeats += 1
+            if calmHeartbeats >= 3 { calmHeartbeats = 0; lend() }
+        } else {
+            calmHeartbeats = 0
+        }
+        if heldBytes > 0 || loanedBytes > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.holdTheEdge() }
+        }
+    }
+
+    /// Audit the loans: .empty on recall means the OS took the pages. Count honestly.
+    func recallLoans() {
+        queue.async { [self] in
+            var taken: UInt64 = 0
+            for buf in loanedBuffers {
+                if buf.setPurgeableState(.nonVolatile) == .empty {
+                    taken += UInt64(Self.step)
+                    Self.fillIncompressible(buf.contents(), Self.step)
+                }
+                buf.setPurgeableState(.volatile)
+            }
+            DispatchQueue.main.async { self.reclaimedByOS += taken }
+        }
+    }
+
+    // MARK: the pressure dance — shed before being shot
+
+    private func startPressureSource() {
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            if src.data.contains(.critical) {
+                DispatchQueue.main.async { self.pressure = "critical" }
+                while os_proc_available_memory() < 2 * self.floor, let p = self.mallocBlocks.popLast() { free(p) }
+                for buf in self.heldBuffers { buf.setPurgeableState(.volatile) }
+                self.loanedBuffers.append(contentsOf: self.heldBuffers)
+                self.heldBuffers.removeAll()
+            } else if src.data.contains(.warning) {
+                DispatchQueue.main.async { self.pressure = "warning" }
+                if let p = self.mallocBlocks.popLast() { free(p) }
+            }
+            self.publishTotals()
+        }
+        src.activate()
+        pressureSource = src
+    }
+
+    // MARK: plumbing
+
+    private func publishTotals() {
+        let m = UInt64(mallocBlocks.count) * UInt64(Self.step)
+        let h = UInt64(heldBuffers.count) * UInt64(Self.step)
+        let l = UInt64(loanedBuffers.count) * UInt64(Self.step)
+        DispatchQueue.main.async {
+            self.mallocHeldBytes = m
+            self.metalHeldBytes = h
+            self.loanedBytes = l
+            if self.pressure != "normal" && os_proc_available_memory() > self.relendHeadroom {
+                self.pressure = "normal"
+            }
+        }
+    }
+
+    private func persist(_ candidate: UInt64, key: String, publish: @escaping (UInt64) -> Void) {
+        let current = UserDefaults.standard.object(forKey: key) as? UInt64 ?? 0
+        if candidate > current {
+            UserDefaults.standard.set(candidate, forKey: key)
+            UserDefaults.standard.synchronize()
+            DispatchQueue.main.async { publish(candidate) }
+        }
+    }
+
+    /// xorshift fill: incompressible, so compressed-memory accounting cannot
+    /// quietly shrink what we claim to hold.
+    private static func fillIncompressible(_ p: UnsafeMutableRawPointer, _ len: Int) {
+        let words = p.bindMemory(to: UInt64.self, capacity: len / 8)
+        var x: UInt64 = 0x9E3779B97F4A7C15 &+ UInt64(UInt(bitPattern: Int(bitPattern: p)))
+        for i in 0..<(len / 8) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17
+            words[i] = x
         }
     }
 }

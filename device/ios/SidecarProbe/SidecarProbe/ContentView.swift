@@ -6,6 +6,8 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var server = LinkServer()
     @StateObject private var engine = LendEngine.shared
+    @StateObject private var pairs = PairStore.shared
+    @State private var showScanner = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var report = ProbeReport.capture()
     @State private var pulse = false
@@ -15,6 +17,10 @@ struct ContentView: View {
     private var lentFraction: CGFloat {
         guard report.physicalMemory > 0 else { return 0 }
         return min(1, CGFloat(Double(engine.heldBytes) / Double(report.physicalMemory)))
+    }
+    private var loanedFraction: CGFloat {
+        guard report.physicalMemory > 0 else { return 0 }
+        return min(1 - lentFraction, CGFloat(Double(engine.loanedBytes) / Double(report.physicalMemory)))
     }
     private var linkActive: Bool {
         Date().timeIntervalSince(server.lastActivity) < 1.5 || engine.hunting
@@ -40,6 +46,11 @@ struct ContentView: View {
                 withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) { pulse = true }
             }
         }
+        .sheet(isPresented: $showScanner) {
+            PairScanSheet { name, key in
+                pairs.add(name: name, key: key)
+            }
+        }
         .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { now in
             let dt = now.timeIntervalSince(sample.at)
             if dt > 0 {
@@ -57,10 +68,14 @@ struct ContentView: View {
         HStack {
             Theme.label("Sidecar Probe").foregroundStyle(Theme.paper.opacity(0.7))
             Spacer()
+            if engine.pressure != "normal" {
+                Theme.label("pressure").foregroundStyle(Theme.signal)
+            }
             Circle()
-                .fill(report.thermalState == "nominal" ? Theme.paper.opacity(0.4) : Theme.signal)
+                .fill(report.thermalState == "nominal" && engine.pressure == "normal"
+                      ? Theme.paper.opacity(0.4) : Theme.signal)
                 .frame(width: 8, height: 8)
-                .accessibilityLabel("thermal \(report.thermalState)")
+                .accessibilityLabel("thermal \(report.thermalState), pressure \(engine.pressure)")
         }
     }
 
@@ -78,10 +93,16 @@ struct ContentView: View {
                 RoundedRectangle(cornerRadius: 26)
                     .fill(Theme.surface)
                     .overlay(alignment: .bottom) {
-                        RoundedRectangle(cornerRadius: 26)
-                            .fill(Theme.paper)
-                            .frame(height: bodyH * lentFraction)
-                            .animation(.spring(duration: 0.6), value: lentFraction)
+                        VStack(spacing: 0) {
+                            // the loan rides above the line, in the link's colour
+                            Rectangle()
+                                .fill(Theme.signal)
+                                .frame(height: bodyH * loanedFraction)
+                            Rectangle()
+                                .fill(Theme.paper)
+                                .frame(height: bodyH * lentFraction)
+                        }
+                        .animation(.spring(duration: 0.6), value: lentFraction + loanedFraction)
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 26))
                     .frame(width: bodyW, height: bodyH)
@@ -144,6 +165,11 @@ struct ContentView: View {
             .font(.system(size: 15))
             .foregroundStyle(Theme.paper.opacity(0.6))
 
+            if engine.loanedBytes > 0 {
+                Text("+ \(gb(engine.loanedBytes)) loaned above the line")
+                    .font(.system(size: 13).monospacedDigit())
+                    .foregroundStyle(Theme.signal)
+            }
             if server.connected && (rate.up > 0.01 || rate.down > 0.01) {
                 Text(String(format: "▲ %.2f Gb/s   ▼ %.2f Gb/s", rate.up, rate.down))
                     .font(.system(size: 13).monospacedDigit())
@@ -155,11 +181,33 @@ struct ContentView: View {
     // MARK: whispers
 
     private var whispers: some View {
-        HStack {
-            whisper("Free on phone", gb(UInt64(max(report.availableToApp, 0))))
-            whisper("Record lend", gb(engine.record))
-            whisper("Physical", gb(report.physicalMemory))
+        VStack(spacing: 10) {
+            HStack {
+                whisper("Free on phone", gb(UInt64(max(report.availableToApp, 0))))
+                whisper("Record held", gb(engine.record))
+                whisper("Record loaned", gb(engine.loanedRecord))
+            }
+            if !pairs.hosts.isEmpty { pairedRow }
         }
+    }
+
+    /// The pairings, as quiet as the other whispers. Long-press to forget one.
+    private var pairedRow: some View {
+        HStack(spacing: 8) {
+            Theme.label("Paired").foregroundStyle(Theme.signal.opacity(0.8))
+            Text(pairs.hosts.map(\.name).joined(separator: " · "))
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.paper.opacity(0.7))
+                .lineLimit(1)
+        }
+        .contextMenu {
+            ForEach(pairs.hosts, id: \.name) { h in
+                Button(role: .destructive) { pairs.forget(h.name) } label: {
+                    Label("Forget \(h.name)", systemImage: "trash")
+                }
+            }
+        }
+        .accessibilityLabel("Paired with \(pairs.hosts.map(\.name).joined(separator: ", ")). Long press to forget.")
     }
 
     private func whisper(_ k: String, _ v: String) -> some View {
@@ -188,6 +236,25 @@ struct ContentView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.paper.opacity(0.4))
                 .multilineTextAlignment(.center)
+            scanVerb
+        }
+    }
+
+    /// Pairing is a quiet verb: present, never shouting over the one idea.
+    private var scanVerb: some View {
+        VStack(spacing: 4) {
+            Button { showScanner = true } label: {
+                Label("Scan to pair", systemImage: "qrcode.viewfinder")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.paper.opacity(0.7))
+                    .frame(minHeight: 32)
+            }
+            if pairs.hosts.isEmpty {
+                Text("Unpaired — any computer on the network may command this phone.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.signal.opacity(0.7))
+                    .multilineTextAlignment(.center)
+            }
         }
     }
 
