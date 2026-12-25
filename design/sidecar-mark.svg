@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Sidecar: the phone rides sidecar to the computer -->
+  <rect width="1024" height="1024" fill="#0E1B2C"/>
+  <rect x="200" y="208" width="400" height="560" rx="64" fill="#F4F1E8"/>
+  <rect x="690" y="512" width="210" height="256" rx="52" fill="#F4F1E8"/>
+  <rect x="560" y="596" width="164" height="68" rx="34" fill="#FF5A1F"/>
+</svg>
