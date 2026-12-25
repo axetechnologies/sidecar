@@ -8,7 +8,7 @@ settings:
     DEVELOPMENT_TEAM: 237Q6KHJY6
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.9"
-    CURRENT_PROJECT_VERSION: 7
+    CURRENT_PROJECT_VERSION: 9
     MARKETING_VERSION: 0.2.0
 targets:
   SidecarProbe:
@@ -24,10 +24,15 @@ targets:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: SidecarProbe/SidecarProbeDebug.entitlements
     info:
       path: SidecarProbe/Info.plist
       properties:
         UILaunchScreen: {}
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleDisplayName: Sidecar Probe
         ITSAppUsesNonExemptEncryption: false
         UIIdleTimerDisabled: true

@@ -179,6 +179,51 @@ final class LendEngine: ObservableObject {
         pressureSource = src
     }
 
+    // MARK: the vault in use — the paired computer's data lives in the held tier
+
+    /// Copy host data into held malloc memory at a byte offset. Returns bytes
+    /// written (0 when out of range). Held tier only: loans are reclaimable and
+    /// must never hold the only copy of anything.
+    func write(at offset: UInt64, _ data: Data) -> Int {
+        queue.sync {
+            let capacity = UInt64(mallocBlocks.count) * UInt64(Self.step)
+            guard offset + UInt64(data.count) <= capacity else { return 0 }
+            var written = 0
+            data.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                var pos = offset
+                while written < data.count {
+                    let block = Int(pos) / Self.step
+                    let inBlock = Int(pos) % Self.step
+                    let n = min(data.count - written, Self.step - inBlock)
+                    memcpy(mallocBlocks[block] + inBlock, src.baseAddress! + written, n)
+                    written += n
+                    pos += UInt64(n)
+                }
+            }
+            return written
+        }
+    }
+
+    /// Read back what the host stored. nil when out of range.
+    func read(at offset: UInt64, count: Int) -> Data? {
+        queue.sync {
+            let capacity = UInt64(mallocBlocks.count) * UInt64(Self.step)
+            guard count > 0, offset + UInt64(count) <= capacity else { return nil }
+            var out = Data(capacity: count)
+            var pos = offset
+            var left = count
+            while left > 0 {
+                let block = Int(pos) / Self.step
+                let inBlock = Int(pos) % Self.step
+                let n = min(left, Self.step - inBlock)
+                out.append(Data(bytes: mallocBlocks[block] + inBlock, count: n))
+                left -= n
+                pos += UInt64(n)
+            }
+            return out
+        }
+    }
+
     // MARK: plumbing
 
     private func publishTotals() {

@@ -30,6 +30,7 @@ var pings = 200
 var jsonOut: String? = nil
 var lend: Int? = nil        // nil: bench; n: lend n MB; 0: release all
 var matmulN: Int? = nil     // --matmul n: ship an n×n×n fp16 GEMM to the phone GPU
+var storeMB: Int? = nil     // --store mb: write Mac data into the lent RAM, read it back, verify
 var wired = false           // --wired: refuse everything but the USB (NCM) interface
 var pairMode = false        // --pair: mint a secret, print the QR, exit
 var qrMode: String? = nil   // --qr ansi|text|png; default: ansi on a tty, else text
@@ -47,6 +48,7 @@ while let a = args.first {
         let v = args.removeFirst()
         lend = v == "release" ? 0 : Int(v) ?? 0
     case "--matmul": matmulN = Int(args.removeFirst()) ?? 0
+    case "--store": storeMB = Int(args.removeFirst()) ?? 0
     case "--wired": wired = true
     case "--pair", "pair": pairMode = true
     case "--qr": qrMode = args.removeFirst()
@@ -329,6 +331,86 @@ if let lendMB = lend {
                  Double(held) / 1_073_741_824, Double(avail) / 1_073_741_824))
     pool.forEach { $0.conn.cancel() }
     exit(0)
+}
+
+// 3.65 STORE mode: the proof the lent memory is USED. The Mac generates its own
+// data, writes it into the phone's held tier, reads every byte back, and compares
+// SHA-256 digests. A matching digest is not a claim — it is arithmetic.
+if let smb = storeMB {
+    guard smb > 0 else { fail("--store wants MB > 0") }
+    // Make sure the phone holds enough: top up the held tier to cover the write.
+    s0.send(header(0x04, smb))
+    let held = s0.recv(exactly: 8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+    _ = s0.recv(exactly: 8)
+    let need = UInt64(smb) << 20
+    guard held >= need else {
+        fail(String(format: "phone holds %.2f GB, need %.2f — hunt or lend first", Double(held) / 1_073_741_824, Double(need) / 1_073_741_824))
+    }
+    print(String(format: "phone holds %.2f GB — writing %d MB of this Mac's data into it", Double(held) / 1_073_741_824, smb))
+
+    func u64be(_ v: UInt64) -> Data { var b = v.bigEndian; return Data(bytes: &b, count: 8) }
+    let chunkBytes = 4 << 20
+    var writeHash = SHA256()
+    var rng = SystemRandomNumberGenerator()
+
+    let t0 = DispatchTime.now()
+    var off: UInt64 = 0
+    while off < need {
+        let n = Int(min(UInt64(chunkBytes), need - off))
+        var chunk = Data(count: n)
+        chunk.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
+            let words = p.bindMemory(to: UInt64.self)
+            for i in 0..<words.count { words[i] = rng.next() }
+        }
+        writeHash.update(data: chunk)
+        s0.send(header(0x08, 8 + n) + u64be(off) + chunk)
+        let wrote = s0.recv(exactly: 8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        guard wrote == UInt64(n) else { fail("phone refused the write at offset \(off)") }
+        off += UInt64(n)
+    }
+    let writeS = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1e9
+    let sentDigest = writeHash.finalize().map { String(format: "%02x", $0) }.joined()
+
+    var readHash = SHA256()
+    let t1 = DispatchTime.now()
+    off = 0
+    while off < need {
+        let n = Int(min(UInt64(chunkBytes), need - off))
+        s0.send(header(0x09, 12) + u64be(off) + {
+            var be = UInt32(n).bigEndian; return Data(bytes: &be, count: 4)
+        }())
+        let served = s0.recv(exactly: 8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        guard served == UInt64(n) else { fail("phone could not serve offset \(off)") }
+        readHash.update(data: s0.recv(exactly: n))
+        off += UInt64(n)
+    }
+    let readS = Double(DispatchTime.now().uptimeNanoseconds - t1.uptimeNanoseconds) / 1e9
+    let gotDigest = readHash.finalize().map { String(format: "%02x", $0) }.joined()
+
+    print(String(format: "wrote %d MB in %.2f s (%.2f Gb/s), read back in %.2f s (%.2f Gb/s)",
+                 smb, writeS, Double(need) * 8 / writeS / 1e9, readS, Double(need) * 8 / readS / 1e9))
+    print("sha256 sent  \(sentDigest)")
+    print("sha256 got   \(gotDigest)")
+    if sentDigest == gotDigest {
+        print("PROOF: every byte this Mac stored in the phone's lent RAM came back identical.")
+    } else {
+        print("MISMATCH — the lent memory did not hold the data. Not proven.")
+    }
+    if let out = jsonOut {
+        let row: [String: Any] = [
+            "ts": ISO8601DateFormatter().string(from: Date()),
+            "store_mb": smb, "write_s": writeS, "read_s": readS,
+            "write_gbps": Double(need) * 8 / writeS / 1e9,
+            "read_gbps": Double(need) * 8 / readS / 1e9,
+            "verified": sentDigest == gotDigest,
+            "sha256": sentDigest,
+        ]
+        let d = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+        try d.write(to: URL(fileURLWithPath: out))
+        print("row -> \(out)")
+    }
+    pool.forEach { $0.conn.cancel() }
+    exit(sentDigest == gotDigest ? 0 : 1)
 }
 
 // 3.7 MATMUL mode: ship an n×n×n fp16 GEMM, time the round trip against the

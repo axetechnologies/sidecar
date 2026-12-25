@@ -66,7 +66,8 @@ struct ContentView: View {
 
     private var header: some View {
         HStack {
-            Theme.label("Sidecar Probe").foregroundStyle(Theme.paper.opacity(0.7))
+            Theme.label("Sidecar Probe · b\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")")
+                .foregroundStyle(Theme.paper.opacity(0.7))
             Spacer()
             if engine.pressure != "normal" {
                 Theme.label("pressure").foregroundStyle(Theme.signal)
@@ -183,7 +184,7 @@ struct ContentView: View {
     private var whispers: some View {
         VStack(spacing: 10) {
             HStack {
-                whisper("Free on phone", gb(UInt64(max(report.availableToApp, 0))))
+                whisper("App budget left", gb(UInt64(max(report.availableToApp, 0))))
                 whisper("Record held", gb(engine.record))
                 whisper("Record loaned", gb(engine.loanedRecord))
             }

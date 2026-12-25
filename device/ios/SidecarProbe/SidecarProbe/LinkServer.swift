@@ -149,6 +149,8 @@ final class LinkServer: ObservableObject {
             case 0x05: self.hello(conn, len: len)
             case 0x06: self.absorbAuth(conn, len: len)
             case 0x07: self.compute(conn, len: len)
+            case 0x08: self.put(conn, len: len)
+            case 0x09: self.get(conn, len: len)
             default: conn.cancel()
             }
         }
@@ -233,6 +235,44 @@ final class LinkServer: ObservableObject {
             var reply = Data(bytes: &n, count: 4)
             reply.append(mine)
             conn.send(content: reply, completion: .contentProcessed { _ in self.readCommand(conn) })
+        }
+    }
+
+    // MARK: storage — the host's data lives in the lent memory
+
+    /// 0x08 PUT: body is u64be offset + payload; the payload is copied into the
+    /// held tier at that offset. Reply u64be bytes written (0 = out of range).
+    private func put(_ conn: NWConnection, len: Int) {
+        guard len > 8 else { conn.cancel(); return }
+        receiveExactly(conn, len, into: Data()) { [weak self] body in
+            guard let self, let body else { conn.cancel(); return }
+            let s = body.startIndex
+            let offset = body[s ..< s + 8].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            let written = LendEngine.shared.write(at: offset, body.dropFirst(8))
+            var n = UInt64(written).bigEndian
+            conn.send(content: Data(bytes: &n, count: 8), completion: .contentProcessed { _ in
+                self.readCommand(conn)
+            })
+        }
+    }
+
+    /// 0x09 GET: body is u64be offset + u32be count; phone streams the bytes back,
+    /// preceded by u64be count actually served (0 = out of range, nothing follows).
+    private func get(_ conn: NWConnection, len: Int) {
+        guard len == 12 else { conn.cancel(); return }
+        receiveExactly(conn, 12, into: Data()) { [weak self] body in
+            guard let self, let body else { conn.cancel(); return }
+            let s = body.startIndex
+            let offset = body[s ..< s + 8].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            let count = body[s + 8 ..< s + 12].reduce(0) { ($0 << 8) | Int($1) }
+            let data = LendEngine.shared.read(at: offset, count: count)
+            var n = UInt64(data?.count ?? 0).bigEndian
+            var reply = Data(bytes: &n, count: 8)
+            if let data { reply.append(data) }
+            self.addDown(reply.count)
+            conn.send(content: reply, completion: .contentProcessed { _ in
+                self.readCommand(conn)
+            })
         }
     }
 
