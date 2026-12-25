@@ -2,12 +2,15 @@ import Foundation
 import Network
 
 // linkbench — measure the real host<->phone link through SidecarProbe.
-// Protocol: 1 byte cmd + u32be length. 0x01 RTT echo, 0x02 UP sink (+u64be ns reply), 0x03 DOWN blast.
-// Usage: linkbench [--mb 256] [--pings 200] [--json out.json]
+// Protocol: 1 byte cmd + u32be length. 0x01 RTT echo, 0x02 UP sink (+u64be ns reply),
+// 0x03 DOWN blast, 0x04 LEND mb (0 releases; +u64be held, u64be available reply),
+// 0x05 HELLO name (+u32be len + name reply).
+// Usage: linkbench [--mb 256] [--pings 200] [--json out.json] [--lend <mb>|release]
 
 var mb = 256
 var pings = 200
 var jsonOut: String? = nil
+var lend: Int? = nil        // nil: bench; n: lend n MB; 0: release all
 var args = Array(CommandLine.arguments.dropFirst())
 while let a = args.first {
     args.removeFirst()
@@ -15,6 +18,9 @@ while let a = args.first {
     case "--mb": mb = Int(args.removeFirst()) ?? 256
     case "--pings": pings = Int(args.removeFirst()) ?? 200
     case "--json": jsonOut = args.removeFirst()
+    case "--lend":
+        let v = args.removeFirst()
+        lend = v == "release" ? 0 : Int(v) ?? 0
     default: FileHandle.standardError.write(Data("unknown arg \(a)\n".utf8)); exit(2)
     }
 }
@@ -75,6 +81,24 @@ func header(_ cmd: UInt8, _ len: Int) -> Data {
     var be = UInt32(len).bigEndian
     h.append(Data(bytes: &be, count: 4))
     return h
+}
+
+// 2.5 HELLO: pair by name — the phone shows who it is lending to.
+let hostName = (Host.current().localizedName ?? "computer").data(using: .utf8)!
+send(header(0x05, hostName.count) + hostName)
+let nameLen = recv(exactly: 4).reduce(0) { ($0 << 8) | Int($1) }
+let phoneName = String(data: recv(exactly: nameLen), encoding: .utf8) ?? "phone"
+print("paired with \(phoneName)")
+
+// 2.6 LEND mode: command the phone to hold (or release) memory, then exit.
+if let lendMB = lend {
+    send(header(0x04, lendMB))
+    let held = recv(exactly: 8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+    let avail = recv(exactly: 8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+    print(String(format: "LEND held %.2f GB, %.2f GB still free on the phone",
+                 Double(held) / 1_073_741_824, Double(avail) / 1_073_741_824))
+    conn.cancel()
+    exit(0)
 }
 
 // 3. RTT: cmd 0x01, 16-byte echo.

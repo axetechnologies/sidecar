@@ -16,6 +16,8 @@ Wire format (host → phone): 1 byte command + u32 big-endian length.
 | 0x01 | RTT | phone echoes the `length`-byte payload |
 | 0x02 | UP | phone sinks `length` bytes, replies u64be phone-side elapsed ns |
 | 0x03 | DOWN | phone streams `length` zero bytes to the host |
+| 0x04 | LEND | `length` is MB to lend (0 releases all); phone allocates and wires it, replies u64be total held + u64be os available |
+| 0x05 | HELLO | `length` is a UTF-8 host name; phone shows "lent to ⟨name⟩" and replies u32be length + its own name |
 
 Build: `xcodegen generate && xcodebuild -project SidecarProbe.xcodeproj -scheme SidecarProbe
 -destination 'generic/platform=iOS' -allowProvisioningUpdates build` (team 237Q6KHJY6,
